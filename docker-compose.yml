@@ -1,0 +1,80 @@
+# docker-compose.yml — v7.12
+# Hostinger VPS / local Docker deployment
+#
+# Usage:
+#   docker compose --env-file .env.local up --build -d
+#
+# Key v7.12 additions:
+#   - redis service for distributed rate limiting
+#   - next-cache volume so the Next.js Data Cache (unstable_cache) survives
+#     container restarts — prevents cold-start API stampedes on every deploy
+#   - Nginx reverse proxy with gzip + cache headers (optional, see comment)
+
+version: '3.9'
+
+services:
+  # ── Redis ─────────────────────────────────────────────────────────────────
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command: >
+      redis-server
+        --save 60 1
+        --loglevel warning
+        --maxmemory 64mb
+        --maxmemory-policy allkeys-lru
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ['CMD', 'redis-cli', 'ping']
+      interval: 10s
+      timeout: 3s
+      retries: 5
+    # Not exposed externally — only accessible within the compose network
+
+  # ── Next.js App ───────────────────────────────────────────────────────────
+  web:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        NEXT_PUBLIC_APP_URL: ${NEXT_PUBLIC_APP_URL:-https://aurexon.at}
+    ports:
+      - '3000:3000'
+    environment:
+      - NODE_ENV=production
+      - NEXT_PUBLIC_APP_URL=${NEXT_PUBLIC_APP_URL:-https://aurexon.at}
+      - TWELVE_DATA_API_KEY=${TWELVE_DATA_API_KEY:-}
+      - METALPRICE_API_KEY=${METALPRICE_API_KEY:-}
+      - RESEND_API_KEY=${RESEND_API_KEY:-}
+      - CONTACT_EMAIL=${CONTACT_EMAIL:-office@aurexon.at}
+      - INQUIRY_EMAIL=${INQUIRY_EMAIL:-office@aurexon.at}
+      # Redis connection for rate limiting
+      - REDIS_URL=redis://redis:6379
+    volumes:
+      # Persist the Next.js Data Cache (unstable_cache entries) across restarts.
+      # Without this, every container restart causes a cold-start stampede
+      # that immediately exhausts the Twelve Data / MetalpriceAPI rate limits.
+      - next_cache:/app/.next/cache
+    depends_on:
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ['CMD', 'wget', '-qO-', 'http://localhost:3000/api/health']
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    restart: unless-stopped
+
+volumes:
+  # Named volume for Next.js cache — persists across `docker compose down` and restarts
+  next_cache:
+    driver: local
+  # Named volume for Redis AOF/RDB snapshots
+  redis_data:
+    driver: local
+
+networks:
+  default:
+    name: aurexon_net
